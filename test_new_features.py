@@ -409,3 +409,70 @@ class TestRetryableStatuses:
     def test_non_retryable_statuses(self):
         assert 400 not in LLMProvider.RETRYABLE_STATUSES
         assert 401 not in LLMProvider.RETRYABLE_STATUSES
+
+
+# ─── Issue #15: dates without a year roll to next year ───────────────────────
+
+class TestYearRollover:
+    NOW = datetime(2026, 12, 20, 10, 0, tzinfo=TZ)
+
+    @pytest.fixture
+    def bot(self):
+        b = ReminderBot.__new__(ReminderBot)
+        b.logger = MagicMock()
+        b.tz = TZ
+        return b
+
+    def _pipeline(self, bot, user_input, llm_time):
+        """Replicate the create-flow validation chain."""
+        t, _, day_found = bot._validate_day_of_week(user_input, llm_time, self.NOW)
+        t, _ = bot._validate_time_of_day(user_input, t, self.NOW, day_reference_found=day_found)
+        return bot._roll_past_date_forward(user_input, t, self.NOW)
+
+    def test_past_date_without_year_rolls_forward(self, bot):
+        t, corrected = self._pipeline(bot, "5 jan pay tax", datetime(2026, 1, 5, 9, 0, tzinfo=TZ))
+        assert t == datetime(2027, 1, 5, 9, 0, tzinfo=TZ)
+        assert corrected
+
+    def test_correct_llm_date_not_overridden_by_leading_time(self, bot):
+        t, corrected = self._pipeline(bot, "9am 5 jan pay tax", datetime(2027, 1, 5, 9, 0, tzinfo=TZ))
+        assert t == datetime(2027, 1, 5, 9, 0, tzinfo=TZ)
+        assert not corrected
+
+    def test_leading_time_and_past_date_rolls_forward(self, bot):
+        t, _ = self._pipeline(bot, "9am 5 jan pay tax", datetime(2026, 1, 5, 9, 0, tzinfo=TZ))
+        assert t == datetime(2027, 1, 5, 9, 0, tzinfo=TZ)
+
+    @pytest.mark.parametrize("text", ["jan 5th renew passport", "15/01 dentist", "2 weeks before march: file taxes"])
+    def test_other_date_formats(self, bot, text):
+        t, corrected = bot._roll_past_date_forward(text, datetime(2026, 1, 15, 9, 0, tzinfo=TZ), self.NOW)
+        assert t.year == 2027 and corrected
+
+    @pytest.mark.parametrize("text", ["5 jan 2026 pay tax", "15/01/26 dentist", "5 jan '26 thing"])
+    def test_explicit_year_is_respected(self, bot, text):
+        past = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
+        assert bot._roll_past_date_forward(text, past, self.NOW) == (past, False)
+
+    def test_future_date_untouched(self, bot):
+        future = datetime(2026, 12, 28, 9, 0, tzinfo=TZ)
+        assert bot._roll_past_date_forward("28 dec party", future, self.NOW) == (future, False)
+
+    def test_no_calendar_date_untouched(self, bot):
+        # Without an explicit date in the input, don't guess a year jump.
+        past = datetime(2026, 12, 19, 9, 0, tzinfo=TZ)
+        assert bot._roll_past_date_forward("call mom", past, self.NOW) == (past, False)
+
+    def test_bare_may_is_not_a_date(self, bot):
+        assert not bot._has_calendar_date("9am I may need to call mom")
+        assert bot._has_calendar_date("may 5 dentist")
+
+    def test_leap_day_rolls_to_feb_28(self, bot):
+        t, _ = bot._roll_past_date_forward(
+            "29 feb thing", datetime(2024, 2, 29, 9, 0, tzinfo=TZ), self.NOW)
+        assert t.date() > self.NOW.date() and t.month == 2
+
+    def test_time_only_input_still_corrected(self, bot):
+        # Regression guard for #2: "3pm call mom" with no date still → today/tomorrow.
+        t, corrected = bot._validate_time_of_day(
+            "3pm call mom", datetime(2026, 12, 25, 15, 0, tzinfo=TZ), self.NOW, day_reference_found=False)
+        assert t.date() == self.NOW.date() and corrected

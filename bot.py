@@ -203,6 +203,11 @@ Relative time with "before":
 - "3 days before Friday" = Tuesday of the same week
 - When a month is mentioned without a day, assume the 1st of that month
 
+Dates without a year (e.g. "5 jan", "Feb 14", "march"):
+- Use the NEXT FUTURE occurrence. If that month/day has already passed this year, use NEXT year.
+- Example: if today is 2026-12-20 and the user says "5 jan", scheduled_time = 2027-01-05.
+- Only use a past year if the user explicitly typed that year.
+
 Common shorthands to recognize:
 - "tmr" = tomorrow
 - "nxt wk" = next week
@@ -1366,6 +1371,54 @@ class ReminderBot:
     # Time pattern for validation (matches 11am, 3pm, 6:30pm, 855am, 1030pm, etc.)
     TIME_PATTERN = re.compile(r'\b(\d{1,4})(?::(\d{2}))?\s*(am|pm)\b', re.IGNORECASE)
 
+    # Issue #15: explicit calendar dates ("5 jan", "jan 5th", "march", "15/02").
+    # Bare "may" is excluded because it is a common English word ("may need to…");
+    # "may 5" / "5 may" still match via the day-adjacent forms.
+    _MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|'
+              r'aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)')
+    CALENDAR_DATE_PATTERN = re.compile(
+        rf'\b\d{{1,2}}(?:st|nd|rd|th)?\s*(?:of\s+)?{_MONTH}\b'          # 5 jan, 5th of jan
+        rf'|\b{_MONTH}\s*\d{{1,2}}(?:st|nd|rd|th)?\b'                    # jan 5, jan 5th
+        rf'|\b(?!may\b){_MONTH}\b'                                       # march (not bare "may")
+        r'|\b\d{1,2}/\d{1,2}\b',                                         # 15/02
+        re.IGNORECASE,
+    )
+    # An explicit year the user typed: 2027, '27, or the yy/yyyy in 15/02/27.
+    EXPLICIT_YEAR_PATTERN = re.compile(
+        r"\b(?:19|20)\d{2}\b|'\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    )
+
+    @classmethod
+    def _has_calendar_date(cls, user_input: str) -> bool:
+        return bool(cls.CALENDAR_DATE_PATTERN.search(user_input))
+
+    def _roll_past_date_forward(
+        self, user_input: str, scheduled_time: Optional[datetime], current_time: datetime
+    ) -> tuple[Optional[datetime], bool]:
+        """Issue #15 backstop: the LLM keeps the current year for dates typed
+        without one ("5 jan" in December → Jan 5 of *this* year, already past).
+        Mirrors /settime DD/MM: if the user named a calendar date, gave no year,
+        and the resolved date is before today, move it to its next future
+        occurrence. Same-day past times are left alone (other validators own
+        those). Returns (time, was_corrected)."""
+        if scheduled_time is None or scheduled_time.date() >= current_time.date():
+            return scheduled_time, False
+        if not self._has_calendar_date(user_input) or self.EXPLICIT_YEAR_PATTERN.search(user_input):
+            return scheduled_time, False
+
+        corrected = scheduled_time
+        while corrected.date() < current_time.date():
+            try:
+                corrected = corrected.replace(year=corrected.year + 1)
+            except ValueError:  # Feb 29 → non-leap year
+                corrected = corrected.replace(year=corrected.year + 1, day=28)
+        self.logger.warning(
+            f"Past date without explicit year: '{user_input}' → LLM gave "
+            f"{scheduled_time.strftime('%Y-%m-%d %H:%M')}, rolled to "
+            f"{corrected.strftime('%Y-%m-%d %H:%M')}"
+        )
+        return corrected, True
+
     # URLs for the issue #7 safety net. \S+ then rstrip of trailing punctuation,
     # because "read https://x.com/abc." captures the trailing dot, which would
     # fail the substring check against a correctly-preserved URL and cause a
@@ -1531,6 +1584,11 @@ class ReminderBot:
         """
         words_to_check = self._get_words_to_check(user_input)
         text_to_check = " ".join(w.rstrip(":;,") for w in words_to_check)
+
+        # Issue #15: "9am 5 jan …" has no weekday/relative word in scope, but the
+        # explicit calendar date IS a day reference — don't force today/tomorrow.
+        if not day_reference_found and self._has_calendar_date(user_input):
+            day_reference_found = True
 
         match = self.TIME_PATTERN.search(text_to_check)
         if not match:
@@ -2970,6 +3028,7 @@ class ReminderBot:
                         new_time = new_time.replace(tzinfo=self.tz)
                 except (ValueError, TypeError):
                     pass
+            new_time, _ = self._roll_past_date_forward(user_input, new_time, self._now())
 
             new_task = result.get("task")
 
@@ -3072,6 +3131,9 @@ class ReminderBot:
         scheduled_time, time_corrected = self._validate_time_of_day(
             user_input, scheduled_time, current_time, day_reference_found=day_found
         )
+        scheduled_time, year_corrected = self._roll_past_date_forward(
+            user_input, scheduled_time, current_time
+        )
 
         # Resolve final time(s) using schedule rules
         final_times = self.scheduler.resolve_time(category, scheduled_time, current_time)
@@ -3093,9 +3155,11 @@ class ReminderBot:
             notes.append("⚡ (day-of-week auto-corrected)")
         if time_corrected:
             notes.append("⚡ (time auto-corrected)")
+        if year_corrected:
+            notes.append("⚡ (year auto-corrected)")
         # Show hint if confidence is low (<20%) OR post-validation was triggered
         low_confidence = time_confidence is not None and time_confidence < 20
-        if low_confidence or day_corrected or time_corrected:
+        if low_confidence or day_corrected or time_corrected or year_corrected:
             notes.append("💡 Wrong? Reply /settime DD/MM[/YY] HH:MM or HHam/pm")
         correction_note = "\n" + "\n".join(notes) if notes else ""
 
