@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.2] - 2026-12-20
+
+### Fixed
+- **Dates without a year scheduled in the past (#15)**: In December, "5 jan …" was saved as January 5 of the *current* year, which had already passed. The prompt had no rule for month/day without a year, and nothing caught the past date afterwards (only `/settime DD/MM` rolled over). Added a prompt rule ("next future occurrence") and a deterministic `_roll_past_date_forward` backstop for create and modify. If the input names a calendar date, has no explicit year, and resolves to a date before today, it moves to next year and shows "⚡ (year auto-corrected)". Also, `_validate_time_of_day` no longer overwrites an explicit calendar date with today/tomorrow when a clock time leads the message ("9am 5 jan …").
+
 ## [1.8.1] - 2026-08-02
 
 ### Changed
